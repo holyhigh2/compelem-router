@@ -43,7 +43,6 @@ export function useRouter() {
  */
 export async function navigate() {
     router.routerInstance!.render(async (newUrl, newQueryString) => {
-        console.log('[navigate] cbk start, url:', newUrl)
         router.url = newUrl
 
         CurrentRouteInfo.params = {}
@@ -235,7 +234,6 @@ export function matchRoutes(routeList: RouteItem[], targetUrl: string, sink: Rou
         }
     })
     let matchList: MatchableRouteMeta[] = []
-    let alternatives: RouteItem[] = []
     let matchedPath: string[] = []
     let toMatchList = MatchableRoutes.filter(r => targetSegments.length >= r.minLength)
     each(targetSegments, (tSeg, tSegIndex) => {
@@ -281,9 +279,7 @@ export function matchRoutes(routeList: RouteItem[], targetUrl: string, sink: Rou
         matchList.push(zMatch[0])
     }
 
-    let rs1 = matchList[0]
-    let rs2 = alternatives[0]
-    let rs = rs1 ?? rs2
+    let rs = matchList[0]
     if (rs) {
         sink.matchedPath = matchedPath
         return rs

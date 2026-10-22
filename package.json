@@ -1,11 +1,25 @@
 {
   "name": "compelem-router",
-  "version": "0.3.0-beta.1",
+  "version": "0.3.0-beta.4",
   "type": "module",
   "description": "A router lib of compelem",
-  "main": "index.umd.js",
-  "module": "index.es.js",
-  "types": "index.d.ts",
+  "main": "./dist/index.umd.cjs",
+  "module": "./dist/index.es.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.es.js",
+      "require": "./dist/index.umd.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "llms.txt",
+    "README.md",
+    "LICENSE"
+  ],
   "author": "holyhigh2",
   "license": "MIT",
   "scripts": {
@@ -13,15 +27,20 @@
     "build": "rimraf dist && vite build",
     "preview": "vite preview"
   },
+  "dependencies": {
+    "query-string": "^9.4.1"
+  },
+  "peerDependencies": {
+    "compelem": "^0.30.0-beta.4",
+    "myfx": "^2.0.0-beta.4"
+  },
   "devDependencies": {
-    "@compelem/compiler": "^0.30.0-beta.3",
-    "compelem": "^0.30.0-beta.3",
-    "myfx": "^2.0.0-beta.2",
-    "query-string": "^9.4.1",
+    "@compelem/compiler": "^0.30.0-beta.4",
+    "compelem": "^0.30.0-beta.4",
+    "myfx": "^2.0.0-beta.4",
     "rimraf": "^6.1.3",
     "typescript": "^6.0.3",
     "vite": "^8.1.1",
-    "vite-plugin-dts": "^5.0.3",
-    "vite-plugin-static-copy": "^4.1.1"
+    "vite-plugin-dts": "^5.0.3"
   }
 }
