@@ -1,14 +1,9 @@
-import { CompElem } from "compelem";
-import { onRouteChange } from "../store";
-import { RouterMode, type Route, type RouteItem, type RouteOption } from "../types";
-import { navigate } from "../utils";
-import { HashRouter } from "./HashRouter";
-import { Routable } from "./Routable";
+import { CompElem } from "compelem"
+import { RouterMode, type Route, type RouteItem, type RouteOption } from "../types.js"
+import { invalidateNavigation, navigate, resolveRoutePath, type NavigationResult } from "../utils.js"
+import { HashRouter } from "./HashRouter.js"
+import type { Routable } from "./Routable.js"
 
-
-/**
- * 路由控制器，单例。负责监控url变化并分发给Routes；控制路由前进、后退、跳转等
- */
 export class Router {
     url: string | undefined
     queryString: string = ''
@@ -16,87 +11,151 @@ export class Router {
     routes: RouteItem[] = []
     routerInstance: Routable | undefined
     entryComponent: CompElem | undefined
+
+    private lastUrl = '/'
+    private expectedHash: string | undefined
+    private pending: { id: number, resolve: () => void, reject: (error: Error) => void } | undefined
+
     constructor(mode: string) {
-        switch (mode) {
-            case RouterMode.Hash:
-                this.routerInstance = HashRouter.getInstance()
-                // 路由状态是唯一数据源：hashchange 只更新状态，
-                // 不再依赖 outlet 注册的挂载点（无挂载点也能安全更新）
-                window.addEventListener('hashchange', () => {
-                    navigate()
-                })
-                break
-            case RouterMode.History:
-                break
+        if (mode !== RouterMode.Hash) {
+            throw new Error(`Router mode '${mode}' is not implemented`)
+        }
+        this.routerInstance = HashRouter.getInstance()
+        this.lastUrl = normalizeHash(window.location.hash)
+        window.addEventListener('hashchange', this.onHashChange)
+    }
+
+    destroy() {
+        window.removeEventListener('hashchange', this.onHashChange)
+        this.pending?.reject(new Error('Router was replaced'))
+        this.pending = undefined
+    }
+
+    private onHashChange = (event: HashChangeEvent) => {
+        const hash = normalizeHash(window.location.hash)
+        const eventHash = hashFromUrl(event.newURL)
+        if (eventHash === this.expectedHash) {
+            this.expectedHash = undefined
+            return
+        }
+        if (hash !== eventHash) return
+
+        const id = invalidateNavigation()
+        this.pending?.reject(new Error('Navigation was superseded'))
+        this.pending = undefined
+        void this.applyNavigation(id, hash)
+    }
+
+    private async applyNavigation(id: number, url: string) {
+        try {
+            const result = await navigate(url, id)
+            if (result.status === 'committed') {
+                const fullPath = result.route?.fullPath ?? result.url
+                if (fullPath !== url) this.routerInstance!.replace(fullPath)
+                this.lastUrl = fullPath
+                await waitForRender()
+                return
+            }
+            this.restoreUrl()
+        } catch {
+            this.restoreUrl()
         }
     }
 
-    /**
-     * 同history.go
-     */
+    private restoreUrl() {
+        const url = window.location.origin + window.location.pathname + window.location.search + '#' + this.lastUrl
+        window.history.replaceState(null, '', url)
+    }
+
     go(delta: number) {
         this.routerInstance?.go(delta)
     }
-    /**
-     * 同history.back
-     */
+
     back() {
         this.routerInstance?.back()
     }
-    /**
-     * 同history.forward
-     */
+
     forward() {
         this.routerInstance?.forward()
     }
-    /**
-     * 向路由历史中增加一条记录并导航到指定地址。
-     * 返回的 Promise 在「路由状态更新 + 视图重渲染」完成后 resolve。
-     * @param route
-     */
+
     push(route: string | RouteOption): Promise<void> {
-        return this.navigateTo(() => this.routerInstance?.push(route))
-    }
-    /**
-     * 替换当前路由历史记录并导航到指定地址
-     * @param route 
-     */
-    replace(route: string | RouteOption): Promise<void> {
-        return this.navigateTo(() => this.routerInstance?.replace(route))
+        return this.navigateTo('push', route)
     }
 
-    /**
-     * 执行导航动作并等待本次路由变更落地
-     */
-    private navigateTo(action: () => void): Promise<void> {
-        return new Promise<void>((resolve) => {
-            let done = false
-            const off = onRouteChange(() => {
-                if (done) return
-                done = true
-                off()
-                // 宏任务：等待 store 里 forceUpdate 触发的重渲染完成
-                setTimeout(resolve, 0)
-            })
-            action()
-            // 兜底：目标地址与当前地址相同时不会触发 hashchange
-            setTimeout(() => {
-                if (done) return
-                done = true
-                off()
-                resolve()
-            }, 100)
+    replace(route: string | RouteOption): Promise<void> {
+        return this.navigateTo('replace', route)
+    }
+
+    private navigateTo(mode: 'push' | 'replace', route: string | RouteOption): Promise<void> {
+        const id = invalidateNavigation()
+        this.pending?.reject(new Error('Navigation was superseded'))
+        this.pending = undefined
+        let path: string
+        try {
+            path = resolveRoutePath(route)
+        } catch (error) {
+            return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+        }
+
+        return new Promise<void>((resolve, reject) => {
+            this.pending = { id, resolve, reject }
+            void (async () => {
+                try {
+                    const result = await navigate(path, id)
+                    if (result.status !== 'committed') {
+                        throw navigationError(result)
+                    }
+                    const fullPath = result.route?.fullPath ?? result.url
+                    await waitForRender()
+                    if (mode === 'push') this.routerInstance!.push(fullPath)
+                    else this.routerInstance!.replace(fullPath)
+                    this.lastUrl = fullPath
+                    this.expectedHash = normalizeHash('#' + fullPath)
+                    this.settle(id)
+                    resolve()
+                } catch (error) {
+                    this.settle(id)
+                    reject(error instanceof Error ? error : new Error(String(error)))
+                }
+            })()
         })
     }
 
-    //guards
-    async beforeEach(to?: Route, from?: Route) {
+    private settle(id: number) {
+        if (this.pending?.id !== id) return
+        this.pending = undefined
+    }
+
+    beforeEach(to?: Route, from?: Route): boolean | Promise<boolean> {
         return true
     }
-    async beforeResolve(to?: Route, from?: Route) {
+
+    beforeResolve(to?: Route, from?: Route): boolean | Promise<boolean> {
         return true
     }
+
     afterEach(to?: Route, from?: Route) {
     }
 }
 
+function normalizeHash(value: string) {
+    const hash = value.replace(/^#/, '')
+    return hash.startsWith('/') ? hash : '/' + hash
+}
+
+function hashFromUrl(value: string) {
+    const index = value.indexOf('#')
+    return normalizeHash(index < 0 ? '' : value.slice(index + 1))
+}
+
+function navigationError(result: NavigationResult): Error {
+    if (result.status === 'cancelled') return new Error('Navigation was cancelled by a guard')
+    if (result.status === 'not-found') return new Error(`No route matches '${result.url}'`)
+    if (result.status === 'redirect-loop') return new Error('Redirect loop detected')
+    return new Error('Navigation was superseded')
+}
+
+function waitForRender() {
+    return new Promise<void>((resolve) => setTimeout(resolve, 0))
+}

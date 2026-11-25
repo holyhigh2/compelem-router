@@ -95,11 +95,7 @@ export interface RouterDevtoolsProvider {
   active(): RouterDevtoolsEntry | undefined
 }
 
-/**
- * 单例注册表：模块级 Map 而非 globalThis，保证多入口（ESM / UMD）下也只有一个。
- * devtools 只通过 provider 的方法访问它，不直接暴露 Map。
- */
-const entries = new Map<string, RouterDevtoolsEntry>()
+const entries = ((globalThis as any)[Symbol.for('compelem-router.devtools.entries')] ??= new Map<string, RouterDevtoolsEntry>()) as Map<string, RouterDevtoolsEntry>
 
 /**
  * 取得（必要时创建）provider 并挂到 globalThis。

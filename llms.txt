@@ -62,8 +62,8 @@ Create a router instance.
 | --- | --- | --- |
 | `mode` | `RouterMode` | `'hash'` (currently supported) |
 | `routes` | `RouteItem[]` | Route table |
-| `beforeEach` | `(to, from) => Promise<boolean>` | Global before each guard |
-| `beforeResolve` | `(to, from) => Promise<boolean>` | Global before resolve guard |
+| `beforeEach` | `(to, from) => boolean \| Promise<boolean>` | Global before each guard |
+| `beforeResolve` | `(to, from) => boolean \| Promise<boolean>` | Global before resolve guard |
 | `afterEach` | `(to, from) => void` | Global after each hook |
 
 ### useRouter(): Router

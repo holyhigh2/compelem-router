@@ -16,8 +16,11 @@ A router lib of compelem —— 基于 [compelem](https://www.npmjs.com/package/
 
 ## 安装
 
+需要 Node.js 22 或更高版本。
+
 ```bash
-npm i compelem-router compelem myfx query-string
+npm i compelem-router compelem myfx
+npm i -D @compelem/compiler
 ```
 
 ## 快速开始
@@ -73,7 +76,7 @@ defineComponents()
 | `redirect` | `string` | 重定向路径 |
 | `children` | `RouteItem[]` | 子路由项数组 |
 | `meta` | `Record<string, any>` | 路由元数据，可传递给守卫回调 |
-| `beforeEnter` | `(to, from) => Promise<boolean>` | 路由项守卫，返回 `true` 放行 |
+| `beforeEnter` | `(to, from) => boolean \| Promise<boolean>` | 路由项守卫，返回 `true` 放行 |
 
 ### 路径匹配语法
 
@@ -116,10 +119,10 @@ createRouter({
 
 | 属性 | 类型 | 说明 |
 | ---- | ---- | ---- |
-| `mode` | `RouterMode` | 路由模式：`'hash'`（当前支持）；`'history'` 预留 |
+| `mode` | `RouterMode` | 路由模式：当前仅支持 `'hash'`；传入 `'history'` 会抛出错误 |
 | `routes` | `RouteItem[]` | 路由表 |
-| `beforeEach` | `(to, from) => Promise<boolean>` | 全局前置守卫 |
-| `beforeResolve` | `(to, from) => Promise<boolean>` | 全局解析守卫 |
+| `beforeEach` | `(to, from) => boolean \| Promise<boolean>` | 全局前置守卫 |
+| `beforeResolve` | `(to, from) => boolean \| Promise<boolean>` | 全局解析守卫 |
 | `afterEach` | `(to, from) => void` | 全局后置钩子 |
 
 ### useRouter(): Router
@@ -193,6 +196,8 @@ render() {
 | `activeClass` | `string` | `'router-link-active'` | 激活样式类名 |
 | `exact` | `boolean` | `false` | 精确匹配。默认按前缀匹配（父路径激活时子路径链接也激活）；开启后仅全路径一致才激活 |
 
+链接支持 Enter / Space 键激活；带 Ctrl / Command / Shift / Alt 或非主键的点击保留浏览器默认行为。
+
 ```ts
 render() {
   return h`<nav>
@@ -234,7 +239,7 @@ off()
 | `path` | `string` | 当前匹配路径（带前导 `/`） |
 | `fullPath` | `string` | 含查询参数的全路径 |
 | `params` | `Record<string, string \| string[]>` | 动态路由参数（已冻结） |
-| `query` | `Record<string, string \| string[]>` | URL 查询参数（支持 `a[]=1&a[]=2` 数组形式） |
+| `query` | `Record<string, string \| string[] \| null>` | URL 查询参数（重复键如 `a=1&a=2` 解析为数组） |
 | `queryString` | `string` | 查询参数字符串 |
 | `matched` | `RouteItem[]` | 匹配的路由项数组，按层级排序（可由末项读取当前路由的 `name` 等） |
 | `meta` | `Record<string, any>` | 路由项元数据 |
@@ -247,7 +252,7 @@ off()
 const router = createRouter({
   mode: 'hash',
   routes: [...],
-  // 返回 Promise<boolean>，true 放行
+  // 返回 boolean 或 Promise<boolean>，true 放行
   async beforeEach(to, from) {
     return true
   },
@@ -323,13 +328,18 @@ export type { RouteChangeCallback }
 // 类型与常量
 export type { Route, RouteItem, RouteOption, RouterOption, ComponentGuards, ... }
 export { RouterMode }              // 'hash' | 'history'
+
+// DevTools
+export { ECOSYSTEM_KEY }
+export type { RouterDevtoolsEntry, RouterDevtoolsProvider, RouterDevtoolsRouteNode, ... }
 ```
 
 ## 开发
 
 ```bash
 npm run dev      # 启动开发服务器
-npm run build    # 构建产物（ESM / UMD）至 dist
+npm run build    # 构建产物（ESM / UMD / 类型声明）至 dist
+npm test         # 运行核心回归测试
 npm run preview  # 预览构建产物
 ```
 

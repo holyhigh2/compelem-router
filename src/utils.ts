@@ -1,33 +1,45 @@
-import { CompElem, showTagError } from "compelem"
-import { clone, compact, concat, each, eachRight, every, filter, flatMap, isEmpty, isString, isUndefined, join, last, map, remove, set, trim } from "myfx"
-import qs from 'query-string'
-import { ComponentRoutesMap, EntrancePropsMap, GlobalRouteNameMap, LastActiveLinks, NextRouteOnComp, OutletRenderedMap, PATH_PATTERN, PATH_SPLITTER, RootComponentContainerMap, ROUTE_REDIRECT_FLAT, RouteItemDerivedMap, RouteMatchedInfo, RouterLinkToExactMap, RouterLinkToMap } from "./const"
-import { registerRouterDevtools, type RouterDevtoolsEntry, type RouterDevtoolsRouteNode } from "./devtools"
-import { Router } from "./router/Router"
-import { getLastRouteChange, getRouteVersion, onRouteChange, routeProxy, setRoute } from "./store"
-import type { MatchableRouteMeta, Route, RouteItem, RouteItemDerivedInfo, RouteItemMatchedInfo, RouteOption, RouterOption } from "./types"
+import type { CompElem } from "compelem"
+import qs from "query-string"
+import { GlobalRouteNameMap, LastActiveLinks, NextRouteOnComp, OutletRenderedMap, PATH_PATTERN, PATH_SPLITTER, RouteItemDerivedMap, RouteMatchedInfo, RouterLinkToExactMap, RouterLinkToMap } from "./const.js"
+import { registerRouterDevtools, type RouterDevtoolsEntry, type RouterDevtoolsRouteNode } from "./devtools.js"
+import { Router } from "./router/Router.js"
+import { getLastRouteChange, getRouteVersion, onRouteChange, resetRouteState, routeProxy, setRoute } from "./store.js"
+import type { MatchableRouteMeta, Route, RouteItem, RouteItemDerivedInfo, RouteItemMatchedInfo, RouteOption, RouterOption } from "./types.js"
 
 let router: Router
-//可选匹配列表
-let MatchableRoutes: MatchableRouteMeta[]
-//当前路由参数
-const CurrentRouteInfo: RouteItemMatchedInfo = { routeMeta: {} as any, matchedPath: [] }
+let MatchableRoutes: MatchableRouteMeta[] = []
+let CurrentRouteInfo: RouteItemMatchedInfo = emptyMatchInfo()
+let navigationGeneration = 0
+
+export type NavigationStatus = 'committed' | 'cancelled' | 'not-found' | 'superseded' | 'redirect-loop'
+
+export interface NavigationResult {
+    status: NavigationStatus
+    url: string
+    route?: Route
+}
 
 export function createRouter(options: RouterOption) {
+    router?.destroy()
     router = new Router(options.mode)
-    if (options.beforeEach)
-        router.beforeEach = options.beforeEach
-    if (options.beforeResolve)
-        router.beforeResolve = options.beforeResolve
-    if (options.afterEach)
-        router.afterEach = options.afterEach
+    if (options.beforeEach) router.beforeEach = options.beforeEach
+    if (options.beforeResolve) router.beforeResolve = options.beforeResolve
+    if (options.afterEach) router.afterEach = options.afterEach
+
     MatchableRoutes = []
-    each(options.routes, r => {
-        let segs = compact(r.path.split(PATH_SPLITTER))
-        buildPathSegments(r, segs, null)
+    GlobalRouteNameMap.clear()
+    RouterLinkToExactMap.clear()
+    RouterLinkToMap.clear()
+    LastActiveLinks.length = 0
+    NextRouteOnComp.clear()
+    CurrentRouteInfo = emptyMatchInfo()
+    RouteMatchedInfo.last = emptyMatchInfo()
+    resetRouteState()
+
+    each(options.routes, (r) => {
+        buildPathSegments(r, compact(r.path.split(PATH_SPLITTER)), null)
     })
     router.routes = options.routes
-    // devtools 接入点：未安装 devtools 时这里只是往 globalThis 挂一个惰性 provider
     registerRouterDevtools(buildRouterDevtoolsEntry(options.mode))
     return router
 }
@@ -36,276 +48,170 @@ export function useRouter() {
     return router
 }
 
-/**
- * 执行路由匹配与守卫，**只更新路由状态，不操作 DOM**。
- * 视图渲染由 outlet 结构指令负责——这样切换过程才会经过
- * 指令更新周期（产出 REPLACE），从而支持过渡动画。
- */
-export async function navigate() {
-    router.routerInstance!.render(async (newUrl, newQueryString) => {
-        router.url = newUrl
-
-        CurrentRouteInfo.params = {}
-        CurrentRouteInfo.queryString = newQueryString
-        CurrentRouteInfo.query = qs.parse(newQueryString) as any
-        CurrentRouteInfo.matchedPath = []
-
-        let targetRoute = matchRoutes(router.routes, newUrl)
-
-        // 无任何匹配（且未注册通配符兜底路由）时放弃本次导航
-        if (!targetRoute) return false
-
-        let redirect = targetRoute.routeItem?.redirect
-        if (redirect) {
-            router.replace(redirect)
-            return
-        }
-
-        NextRouteOnComp.clear()
-        each(targetRoute.routeStack, (r, i) => {
-            let nextR = targetRoute.routeStack[i + 1]
-            if (r.component && nextR) {
-                NextRouteOnComp.set(r.component, nextR)
-            }
-        })
-
-        CurrentRouteInfo.routeMeta = targetRoute
-
-        let dels: any[] = []
-        remove(LastActiveLinks, link => !link.deref() || link.deref()?.isDestroyed)
-        //router-link active
-        each(LastActiveLinks, link => {
-            link.deref()?.toggleActive(false)
-            dels.push(link)
-        })
-        remove(LastActiveLinks, link => dels.includes(link))
-        // let redirectFlat = sessionStorage.getItem(ROUTE_REDIRECT_FLAT)
-        sessionStorage.removeItem(ROUTE_REDIRECT_FLAT)
-        if (targetRoute) {
-            let exactLinks = RouterLinkToExactMap.get(newUrl)!
-            let links = RouterLinkToMap.get(newUrl)!
-            // remove(exactLinks, link => !link.deref())
-            each(exactLinks, link => {
-                link.deref()?.toggleActive(true)
-                LastActiveLinks.push(link)
-            })
-            // remove(links, link => !link.deref())
-            each(links, link => {
-                let linkUrl = link.deref()?._getPath()!
-                let linkUrlParts = linkUrl.split('/')
-                let routerUrlParts = newUrl.split('/')
-                if (linkUrlParts.length <= routerUrlParts.length && every(linkUrlParts, (p, i) => p === routerUrlParts[i])) {
-                    link.deref()?.toggleActive(true)
-                    LastActiveLinks.push(link)
-                }
-            })
-        }
-
-        let startI = 0
-        each(RouteMatchedInfo.last?.routeMeta?.routeStack, (r, i) => {
-            if (r !== CurrentRouteInfo.routeMeta.routeStack[i]) {
-                startI = i
-                return false
-            }
-        })
-
-        const r = CurrentRouteInfo.routeMeta.routeStack[startI]
-        const fromRouteItem = RouteMatchedInfo.last.routeMeta?.routeItem
-
-        // 路由项守卫
-        if (r?.beforeEnter instanceof Function) {
-            let rs = await r.beforeEnter(r, fromRouteItem)
-            if (rs !== true) return false
-        }
-
-        let fromRoute = buildRoute(fromRouteItem, RouteMatchedInfo.last.matchedPath)
-        let toRoute = buildRoute(CurrentRouteInfo.routeMeta.routeItem)
-        if (!toRoute) return false
-
-        // 全局守卫
-        if (await router.beforeEach(toRoute, fromRoute) !== true) return false
-        if (await router.beforeResolve(toRoute, fromRoute) !== true) return false
-
-        // 只更新路由状态：DOM 由 outlet 结构指令渲染
-        setRoute(toRoute, CurrentRouteInfo.routeMeta.routeStack?.[0] ?? CurrentRouteInfo.routeMeta.routeItem, fromRoute)
-        router.afterEach(toRoute, fromRoute)
-
-        RouteMatchedInfo.last = clone(CurrentRouteInfo)
-    })
+export function invalidateNavigation() {
+    return ++navigationGeneration
 }
-export async function renderRoute(targetRoute: RouteItem, pointNode: Node, props?: Record<string, any>, updateRoute?: Function) {
-    if (targetRoute) {
-        let fromRouteItem = RouteMatchedInfo.last.routeMeta?.routeItem
-        if (targetRoute.beforeEnter instanceof Function) {
-            let rs = await targetRoute.beforeEnter(targetRoute, fromRouteItem)
-            if (rs !== true) return true
-        }
 
-        if (updateRoute) updateRoute()
+export async function navigate(target?: string, navigationId = invalidateNavigation(), redirects: RouteItem[] = []): Promise<NavigationResult> {
+    if (!router?.routerInstance) throw new Error('Router is not initialized')
 
-        let fromRoute = buildRoute(fromRouteItem, RouteMatchedInfo.last.matchedPath)
-        let toRoute = buildRoute(CurrentRouteInfo.routeMeta.routeItem)
-        //todo 这里组件自身不直接实现守卫，通过useRouteGuard()实现
-        let lastComponent = OutletRenderedMap.get(pointNode) as any
-        //组件守卫
-
-        if (lastComponent?.routeLeave)
-            lastComponent?.routeLeave(toRoute, fromRoute)
-
-        let c
-        if (lastComponent) {
-            if (lastComponent instanceof targetRoute.component!) {
-                c = lastComponent
-            } else {
-                c = new targetRoute.component!()
-                lastComponent.parentNode?.replaceChild(c, lastComponent);
-                //todo 这里可以增加缓存
-                (lastComponent as CompElem).destroy()
-            }
-        } else {
-            c = new targetRoute.component!();
-            (pointNode as HTMLElement).before(c)
-        }
-
-        OutletRenderedMap.set(pointNode!, c)
-
-        ComponentRoutesMap.set(c, targetRoute)
-
-        //组件守卫
-        if (c.routeEnter) {
-            c.routeEnter(toRoute, fromRoute)
-        }
-
-        //入口参数
-        if (c && props) {
-            each(props, (p, k) => {
-                set(c, k, p)
-            })
-        }
-    }
-    else if (pointNode) {
-        let lastComponent = OutletRenderedMap.get(pointNode!) as any
-        //守卫
-        if (lastComponent?.routeLeave) {
-            let fromRoute = buildRoute(last(RouteMatchedInfo.last.routeMeta!.routeStack!))
-            lastComponent?.routeLeave(undefined, fromRoute)
-        }
-        lastComponent.remove();
-        (lastComponent as CompElem).destroy()
-        OutletRenderedMap.delete(pointNode!)
-    }
-}
-export function buildRoute(routeItem?: RouteItem, matchedPath?: string[]) {
-    if (!routeItem) return routeItem
-    let rs: Route = { path: '', fullPath: '' }
-    let targetIndex = CurrentRouteInfo.routeMeta?.routeStack?.findIndex(item => item === routeItem) ?? -1
-
-    if (RouteItemDerivedMap.get(routeItem)?.isDefault) {
-        targetIndex = (CurrentRouteInfo.matchedPath?.length ?? 1) - 1
-    }
-
-    // 归一路径：始终带前导斜杠，与 router.url 语义一致
-    rs.path = '/' + ((matchedPath ?? CurrentRouteInfo.matchedPath?.slice(0, targetIndex + 1))?.join('/') ?? '')
-    rs.query = CurrentRouteInfo.query
-    rs.queryString = CurrentRouteInfo.queryString
-    rs.fullPath = rs.path + (rs.queryString ? '?' + rs.queryString : '')
-    rs.params = Object.freeze(CurrentRouteInfo.params)
-    rs.meta = routeItem.meta
-    rs.name = routeItem.name
-    rs.matched = clone(CurrentRouteInfo.routeMeta?.routeStack!)
-
-    return rs
-}
-/**
- * 路由匹配。**只做匹配，不落地路由状态**（状态由调用方决定写到哪里）。
- *
- * @param sink 匹配结果的写入目标。默认写模块级的 `CurrentRouteInfo`（即真实的
- *   当前路由状态）。devtools 的「URL 试算」会传入一个临时 sink，从而在不污染
- *   当前路由的前提下回答"这个 URL 会命中哪条路由"。
- */
-export function matchRoutes(routeList: RouteItem[], targetUrl: string, sink: RouteItemMatchedInfo = CurrentRouteInfo) {
-    let targetSegments = compact(targetUrl.split('/'))
-
-    let defaultRoute: MatchableRouteMeta | undefined
-    each(routeList, r => {
-        let derived = RouteItemDerivedMap.get(r)
-        if (derived?.isDefault) {
-            defaultRoute = { routeItem: r, pathSegments: [], routeStack: [r], minLength: 0 }
-        }
-    })
-    let matchList: MatchableRouteMeta[] = []
-    let matchedPath: string[] = []
-    let toMatchList = MatchableRoutes.filter(r => targetSegments.length >= r.minLength)
-    each(targetSegments, (tSeg, tSegIndex) => {
-        matchList = flatMap(toMatchList, r => {
-            let seg = r.pathSegments[tSegIndex]
-            if (!seg) {
-                return []
-            }
-            if (seg.isStatic) {
-                if (seg.isWildcard) {
-                    return r
-                } else if (seg.text === tSeg) {
-                    return r
-                }
-            } else {
-                let rs = seg.text.match(PATH_PATTERN)
-                let { param, exp } = rs?.groups ?? {}
-                if (rs && exp) {
-                    let testStr = tSeg.replace(rs[0], '')
-                    let expChecker = new RegExp(exp)
-                    if (expChecker.test(testStr)) {
-                        sink.params![param] = testStr
-                    } else {
-                        return []
-                    }
-                } else {
-                    sink.params![param] = tSeg
-                }
-                return r
-            }
-
-            return []
-        })
-        if (!isEmpty(routeList)) {
-            matchedPath.push(tSeg)
-        } else {
-            return false
-        }
-    })
-
-    let zMatch = filter(toMatchList, m => m.minLength < 1)
-    if (targetSegments.length < 1 && zMatch[0]) {
-        matchList.push(zMatch[0])
-    }
-
-    let rs = matchList[0]
-    if (rs) {
-        sink.matchedPath = matchedPath
-        return rs
-    }
-
-    if (defaultRoute) {
-        sink.matchedPath = targetSegments
-    }
-    return defaultRoute
-}
-/**
- * 「URL → 命中哪条路由」试算。**完全无副作用**：
- * 用一次性 sink 承接 matchRoutes 的参数/路径写入，不触碰真实的 `CurrentRouteInfo`。
- * 因此可以在任意时刻被 devtools 反复调用，用于回答"为什么我的路由没匹配上"。
- */
-export function tryMatchRoute(url: string) {
-    const sink: RouteItemMatchedInfo = {
+    const rawUrl = target ?? window.location.hash.replace(/^#/, '')
+    const { path: url, queryString } = splitUrl(rawUrl)
+    const context: RouteItemMatchedInfo = {
         routeMeta: {} as MatchableRouteMeta,
         matchedPath: [],
         params: {},
-        query: {},
-        queryString: '',
+        query: qs.parse(queryString) as RouteItemMatchedInfo['query'],
+        queryString,
     }
-    const meta = matchRoutes(router?.routes ?? [], url, sink)
+    const targetRoute = matchRoutes(router.routes, url, context)
+    if (!targetRoute) return { status: 'not-found', url }
+
+    const redirect = targetRoute.routeItem.redirect
+    if (redirect) {
+        if (redirects.includes(targetRoute.routeItem) || redirects.length >= 20) {
+            return { status: 'redirect-loop', url }
+        }
+        const result = await navigate(redirect, navigationId, [...redirects, targetRoute.routeItem])
+        if (result.route) result.route.redirectedFrom = buildRoute(context, targetRoute.routeItem)
+        return { ...result, url: result.url }
+    }
+
+    const fromContext = RouteMatchedInfo.last.routeMeta?.routeItem ? RouteMatchedInfo.last : emptyMatchInfo()
+    const fromRouteItem = fromContext.routeMeta?.routeItem
+    const fromStack = fromContext.routeMeta?.routeStack ?? []
+    const fromRoute = buildRoute(fromContext, fromRouteItem)
+
+    for (const routeItem of targetRoute.routeStack) {
+        if (fromStack.includes(routeItem)) continue
+        if (routeItem.beforeEnter) {
+            const allowed = await routeItem.beforeEnter(routeItem, fromRouteItem)
+            if (!isCurrent(navigationId)) return { status: 'superseded', url }
+            if (allowed !== true) return { status: 'cancelled', url }
+        }
+    }
+
+    const toRoute = buildRoute(context, targetRoute.routeItem)
+    if (!toRoute) return { status: 'not-found', url }
+    if (await router.beforeEach(toRoute, fromRoute) !== true) return cancelledOrSuperseded(navigationId, url)
+    if (await router.beforeResolve(toRoute, fromRoute) !== true) return cancelledOrSuperseded(navigationId, url)
+    if (!isCurrent(navigationId)) return { status: 'superseded', url }
+
+    CurrentRouteInfo = context
+    NextRouteOnComp.clear()
+    for (let i = 0; i < targetRoute.routeStack.length - 1; i++) {
+        const routeItem = targetRoute.routeStack[i]
+        const nextRoute = targetRoute.routeStack[i + 1]
+        if (routeItem.component) NextRouteOnComp.set(routeItem.component, nextRoute)
+    }
+
+    updateActiveLinks(url)
+    const rootRoute = targetRoute.routeStack.find((routeItem) => routeItem.component) ?? targetRoute.routeItem
+    setRoute(toRoute, rootRoute, fromRoute)
+    router.url = url
+    router.queryString = queryString
+    router.query = context.query ?? {}
+    RouteMatchedInfo.last = snapshotMatchInfo(context)
+    router.afterEach(toRoute, fromRoute)
+
+    return { status: 'committed', url, route: toRoute }
+}
+
+export function renderRoute(targetRoute: RouteItem | undefined, pointNode: Node, props?: Record<string, any>) {
+    const [toRoute, fromRoute] = getLastRouteChange()
+    const lastComponent = OutletRenderedMap.get(pointNode) as any
+
+    if (!targetRoute?.component) {
+        if (!lastComponent) return
+        lastComponent.routeLeave?.(toRoute, fromRoute)
+        lastComponent.remove()
+        lastComponent.destroy()
+        OutletRenderedMap.delete(pointNode)
+        return
+    }
+
+    let component: any
+    let reused = false
+    if (lastComponent) {
+        if (lastComponent instanceof targetRoute.component) {
+            component = lastComponent
+            reused = true
+        } else {
+            lastComponent.routeLeave?.(toRoute, fromRoute)
+            component = new targetRoute.component()
+            lastComponent.parentNode?.replaceChild(component, lastComponent)
+            lastComponent.destroy()
+        }
+    } else {
+        component = new targetRoute.component()
+        ;(pointNode as HTMLElement).before(component)
+    }
+
+    OutletRenderedMap.set(pointNode, component)
+    if (props) {
+        for (const [key, value] of Object.entries(props)) set(component, key, value)
+    }
+    if (!reused) component.routeEnter?.(toRoute, fromRoute)
+}
+
+export function buildRoute(context: RouteItemMatchedInfo, routeItem?: RouteItem): Route | undefined {
+    if (!routeItem || !context.routeMeta?.routeStack) return undefined
+    const routeStack = context.routeMeta.routeStack
+    const targetIndex = routeStack.indexOf(routeItem)
+    if (targetIndex < 0) return undefined
+
+    const matchedPath = context.stackPaths?.[targetIndex] ?? context.matchedPath ?? []
+    const path = '/' + matchedPath.join('/')
+    const queryString = context.queryString ?? ''
+    return {
+        path,
+        fullPath: path + (queryString ? '?' + queryString : ''),
+        params: Object.freeze({ ...(context.stackParams?.[targetIndex] ?? context.params ?? {}) }),
+        query: context.query,
+        queryString,
+        name: routeItem.name,
+        matched: routeStack.slice(),
+        redirectedFrom: context.redirectedFrom,
+        meta: routeItem.meta,
+    }
+}
+
+export function matchRoutes(routeList: RouteItem[], targetUrl: string, sink: RouteItemMatchedInfo = CurrentRouteInfo) {
+    const { path } = splitUrl(targetUrl)
+    const targetSegments = compact(path.split('/'))
+
+    for (const candidate of MatchableRoutes) {
+        if (targetSegments.length < candidate.minLength) continue
+        const matched = matchCandidate(candidate, targetSegments)
+        if (!matched) continue
+        sink.routeMeta = candidate
+        sink.matchedPath = targetSegments.slice()
+        sink.params = matched.params
+        sink.stackPaths = candidate.routeBoundaries.map((boundary) => targetSegments.slice(0, matched.pathCounts[boundary]))
+        sink.stackParams = candidate.routeBoundaries.map((boundary) => ({ ...matched.paramStates[boundary] }))
+        sink.redirectedFrom = undefined
+        return candidate
+    }
+
+    const defaultRoute = MatchableRoutes.find((candidate) => RouteItemDerivedMap.get(candidate.routeItem)?.isDefault)
+        ?? buildDefaultRoute(routeList)
+    if (!defaultRoute) return undefined
+
+    sink.routeMeta = defaultRoute
+    sink.matchedPath = targetSegments.slice()
+    sink.params = {}
+    sink.stackPaths = defaultRoute.routeStack.map(() => targetSegments.slice())
+    sink.stackParams = defaultRoute.routeStack.map(() => ({}))
+    sink.redirectedFrom = undefined
+    return defaultRoute
+}
+
+export function tryMatchRoute(url: string) {
+    const { path } = splitUrl(url)
+    const sink = emptyMatchInfo()
+    const meta = matchRoutes(router?.routes ?? [], path, sink)
     if (!meta || !meta.routeItem) {
-        return { url, matched: false, chain: [], params: {}, matchedPath: sink.matchedPath ?? [] }
+        return { url, matched: false, chain: [], params: {}, matchedPath: [] }
     }
     return {
         url,
@@ -317,80 +223,242 @@ export function tryMatchRoute(url: string) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// devtools 接入
-// ---------------------------------------------------------------------------
-
-function componentName(c?: unknown) {
-    if (!c) return undefined
-    return (c as any).name || 'Anonymous'
+export function setEntryComponent(comp: CompElem, con: Node, props?: Record<string, any>) {
+    if (router.entryComponent) return false
+    router.entryComponent = comp
+    return true
 }
 
-/** RouteItem → 可序列化的简要投影（component 是构造函数，不能直接透传） */
-function toRouteBrief(r: RouteItem) {
+function buildPathSegments(r: RouteItem, segs: string[], parentRoute: RouteItem | null, pathSegs: Record<string, any>[] = [], stackRoutes: RouteItem[] = [], routeBoundaries: number[] = []) {
+    const derived: RouteItemDerivedInfo = {}
+    derived.pathSegments = segs.map((seg, index) => {
+        const isStatic = !seg.includes(':')
+        const isWildcard = seg === '*'
+        const isOptional = seg.startsWith('?') && index === segs.length - 1
+        return { text: isOptional ? seg.substring(1) : seg, isStatic, isWildcard, isOptional }
+    })
+    if (r.path === '*') derived.isDefault = true
+    if (parentRoute) derived.parentRouteItem = parentRoute
+    RouteItemDerivedMap.set(r, derived)
+    if (r.name) GlobalRouteNameMap.set(r.name, r)
+
+    const nextSegments = [...pathSegs, ...derived.pathSegments]
+    const nextStack = [...stackRoutes, r]
+    const nextBoundaries = [...routeBoundaries, nextSegments.length]
+    if (r.component || r.redirect) {
+        const wildcardIndex = nextSegments.findIndex((segment) => segment.isWildcard)
+        const requiredSegments = nextSegments.slice(0, wildcardIndex < 0 ? nextSegments.length : wildcardIndex)
+        MatchableRoutes.push({
+            routeItem: r,
+            pathSegments: nextSegments,
+            routeStack: nextStack,
+            routeBoundaries: nextBoundaries,
+            minLength: wildcardIndex < 0 ? requiredSegments.filter((segment) => !segment.isOptional).length : 0,
+        })
+    }
+
+    each(r.children, (child) => {
+        buildPathSegments(child, compact(child.path.split(PATH_SPLITTER)), r, nextSegments, nextStack, nextBoundaries)
+    })
+}
+
+function matchCandidate(candidate: MatchableRouteMeta, targetSegments: string[]) {
+    type CandidateMatch = {
+        params: Record<string, string>
+        pathCounts: number[]
+        paramStates: Record<string, string>[]
+    }
+
+    const match = (segmentIndex: number, pathIndex: number, params: Record<string, string>, paramStates: Record<string, string>[], pathCounts: number[]): CandidateMatch | undefined => {
+        const nextPathCounts = [...pathCounts, pathIndex]
+        if (segmentIndex === candidate.pathSegments.length) {
+            return pathIndex === targetSegments.length ? { params, pathCounts: nextPathCounts, paramStates } : undefined
+        }
+
+        const segment = candidate.pathSegments[segmentIndex]
+        if (segment.isOptional) {
+            const skipped = match(segmentIndex + 1, pathIndex, params, [...paramStates, { ...params }], nextPathCounts)
+            if (skipped) return skipped
+        }
+        if (pathIndex >= targetSegments.length) return undefined
+
+        const target = targetSegments[pathIndex]
+        let nextParams = params
+        let nextPathIndex = pathIndex + 1
+        if (segment.isWildcard) {
+            nextPathIndex = targetSegments.length
+        } else if (segment.isStatic) {
+            if (segment.text !== target) return undefined
+        } else {
+            const parsed = segment.text.match(PATH_PATTERN)
+            const { param, exp } = parsed?.groups ?? {}
+            if (!parsed || !param) return undefined
+            if (exp) {
+                try {
+                    if (!new RegExp(`^(?:${exp})$`).test(target)) return undefined
+                } catch {
+                    return undefined
+                }
+            }
+            nextParams = { ...params, [param]: target }
+        }
+
+        return match(segmentIndex + 1, nextPathIndex, nextParams, [...paramStates, { ...nextParams }], nextPathCounts)
+    }
+
+    return match(0, 0, {}, [{}], [])
+}
+
+function buildDefaultRoute(routeList: RouteItem[]): MatchableRouteMeta | undefined {
+    for (const routeItem of routeList) {
+        const derived = RouteItemDerivedMap.get(routeItem)
+        if (derived?.isDefault) {
+            return { routeItem, pathSegments: [], routeStack: [routeItem], routeBoundaries: [0], minLength: 0 }
+        }
+        const child = routeItem.children ? buildDefaultRoute(routeItem.children) : undefined
+        if (child) return child
+    }
+    return undefined
+}
+
+export function buildRoutePath(route: RouteOption) {
+    let routeItem = route.name ? GlobalRouteNameMap.get(route.name) : undefined
+    if (!routeItem) throw new Error(`Cannot find RouterItem with name '${route.name}'`)
+    const params = route.params ?? {}
+    const segments: string[] = []
+    const chain: RouteItem[] = []
+
+    while (routeItem) {
+        chain.push(routeItem)
+        routeItem = RouteItemDerivedMap.get(routeItem)!.parentRouteItem
+    }
+    for (const item of chain.reverse()) {
+        const derived = RouteItemDerivedMap.get(item)!
+        for (const segment of derived.pathSegments ?? []) {
+            if (segment.isStatic) {
+                segments.push(segment.text)
+                continue
+            }
+            const parsed = segment.text.match(PATH_PATTERN)
+            const param = parsed?.groups?.param
+            if (!param) continue
+            const value = params[param]
+            if (value === undefined) {
+                if (segment.isOptional) continue
+                throw new Error(`Missing URL param '${param}'`)
+            }
+            segments.push(encodeURIComponent(String(value)))
+        }
+    }
+
+    const query = serializeQuery(route.query)
+    return '/' + segments.join('/') + (query ? '?' + query : '')
+}
+
+export function resolveRoutePath(route: string | RouteOption) {
+    if (typeof route === 'string') return normalizeRoutePath(route)
+    if (route.path) {
+        const { path, queryString } = splitUrl(route.path)
+        const params = route.params ?? {}
+        const segments = compact(path.split('/')).map((segment) => {
+            const optional = segment.startsWith('?')
+            const text = optional ? segment.substring(1) : segment
+            const replaced = text.replace(PATH_PATTERN, (...args: any[]) => {
+                const param = args[args.length - 1]?.param as string | undefined
+                if (!param) return args[0]
+                const value = params[param]
+                if (value === undefined) {
+                    if (optional) return ''
+                    throw new Error(`Missing URL param '${param}'`)
+                }
+                return encodeURIComponent(String(value))
+            })
+            return replaced
+        }).filter(Boolean)
+        const query = queryString || serializeQuery(route.query)
+        return '/' + segments.join('/') + (query ? '?' + query : '')
+    }
+    return buildRoutePath(route)
+}
+
+function updateActiveLinks(url: string) {
+    each(LastActiveLinks, (link) => link.deref()?.toggleActive(false))
+    LastActiveLinks.length = 0
+
+    for (const [linkPath, links] of RouterLinkToMap) {
+        const linkParts = compact(linkPath.split('/'))
+        const urlParts = compact(url.split('/'))
+        if (linkParts.length > urlParts.length) continue
+        if (!linkParts.every((part, index) => part === urlParts[index])) continue
+        each(links, (link) => {
+            if (!link.deref() || LastActiveLinks.includes(link)) return
+            link.deref()?.toggleActive(true)
+            LastActiveLinks.push(link)
+        })
+    }
+
+    each(RouterLinkToExactMap.get(url), (link) => {
+        if (!link.deref() || LastActiveLinks.includes(link)) return
+        link.deref()?.toggleActive(true)
+        LastActiveLinks.push(link)
+    })
+}
+
+function componentName(component?: unknown) {
+    if (!component) return undefined
+    return (component as any).name || 'Anonymous'
+}
+
+function toRouteBrief(routeItem: RouteItem) {
     return {
-        path: r.path,
-        name: r.name,
-        component: componentName(r.component),
-        redirect: r.redirect,
+        path: routeItem.path,
+        name: routeItem.name,
+        component: componentName(routeItem.component),
+        redirect: routeItem.redirect,
     }
 }
 
-/** RouteItem → 可序列化的路由表节点（含 devtools 解释匹配用的段解析结果） */
-function toRouteNode(r: RouteItem): RouterDevtoolsRouteNode {
-    const derived = RouteItemDerivedMap.get(r)
+function toRouteNode(routeItem: RouteItem): RouterDevtoolsRouteNode {
+    const derived = RouteItemDerivedMap.get(routeItem)
     return {
-        path: r.path,
-        name: r.name,
-        redirect: r.redirect,
-        component: componentName(r.component),
-        meta: r.meta,
-        hasBeforeEnter: typeof r.beforeEnter === 'function',
+        path: routeItem.path,
+        name: routeItem.name,
+        redirect: routeItem.redirect,
+        component: componentName(routeItem.component),
+        meta: serializable(routeItem.meta),
+        hasBeforeEnter: typeof routeItem.beforeEnter === 'function',
         isDefault: !!derived?.isDefault,
-        segments: derived?.pathSegments?.map(s => ({
-            text: s.text,
-            isStatic: s.isStatic,
-            isWildcard: s.isWildcard,
-            isOptional: s.isOptional,
-        })),
-        children: r.children?.length ? r.children.map(toRouteNode) : undefined,
+        segments: derived?.pathSegments?.map((segment) => ({ ...segment })),
+        children: routeItem.children?.length ? routeItem.children.map(toRouteNode) : undefined,
     }
 }
 
-/** Route → 可序列化快照（matched 是 RouteItem[]，只保留 path/name/component） */
-function snapshotRoute(r?: Route | null) {
-    if (!r) return null
+function snapshotRoute(route?: Route | null) {
+    if (!route) return null
     return {
-        path: r.path,
-        fullPath: r.fullPath,
-        hash: r.hash,
-        name: r.name,
-        params: r.params ? { ...r.params } : undefined,
-        query: r.query ? { ...r.query } : undefined,
-        queryString: r.queryString,
-        meta: r.meta,
-        matched: r.matched?.map(m => ({ path: m.path, name: m.name, component: componentName(m.component) })),
+        path: route.path,
+        fullPath: route.fullPath,
+        hash: route.hash,
+        name: route.name,
+        params: route.params ? { ...route.params } : undefined,
+        query: route.query ? { ...route.query } : undefined,
+        queryString: route.queryString,
+        meta: serializable(route.meta),
+        matched: route.matched?.map((routeItem) => ({ path: routeItem.path, name: routeItem.name, component: componentName(routeItem.component) })),
     }
 }
 
-/** 组装登记项。全部能力以闭包形式持有，devtools.ts 因此不需要 import 本模块。 */
 function buildRouterDevtoolsEntry(mode: string): RouterDevtoolsEntry {
     return {
         id: 'router',
         routes: () => (router?.routes ?? []).map(toRouteNode),
         current: () => {
-            const snap = snapshotRoute(routeProxy)
-            if (!snap) return null
+            const snapshot = snapshotRoute(routeProxy)
+            if (!snapshot) return null
             const [, lastFrom] = getLastRouteChange()
-            return {
-                ...snap,
-                version: getRouteVersion(),
-                from: snapshotRoute(lastFrom),
-                mode,
-                url: router?.url,
-            }
+            return { ...snapshot, version: getRouteVersion(), from: snapshotRoute(lastFrom), mode, url: router?.url }
         },
-        match: (url: string) => tryMatchRoute(url),
+        match: (url) => tryMatchRoute(url),
         navigate: async (action, payload) => {
             try {
                 switch (action) {
@@ -401,104 +469,85 @@ function buildRouterDevtoolsEntry(mode: string): RouterDevtoolsEntry {
                     case 'push':
                     default: await router.push(payload); return { ok: true, url: router.url }
                 }
-            } catch (e: any) {
-                return { ok: false, error: String(e?.message ?? e) }
+            } catch (error: any) {
+                return { ok: false, error: String(error?.message ?? error) }
             }
         },
-        subscribe: (cb) => onRouteChange((to, from) => cb(snapshotRoute(to), snapshotRoute(from))),
+        subscribe: (callback) => onRouteChange((to, from) => callback(snapshotRoute(to), snapshotRoute(from))),
     }
 }
 
-export function setEntryComponent(comp: CompElem, con: Node, props?: Record<string, any>) {
-    if (router.entryComponent) return false
-    router.entryComponent = comp
-    RootComponentContainerMap.set(comp, con)
-    EntrancePropsMap.set(con, props)
-}
-
-function buildPathSegments(r: RouteItem, segs: string[], parentRoute: RouteItem | null, pathSegs: Record<string, any>[] = [], stackRoutes: RouteItem[] = []) {
-    let segLastIndex = segs.length - 1
-    let derived = {} as RouteItemDerivedInfo
-    let pathSegments = derived.pathSegments = segs.map((seg, i) => {
-        let isStatic = !seg.includes(':')
-        let isWildcard = seg === '*'
-        let isOptional = false
-        if (seg[0] === '?' && segLastIndex === i && isEmpty(r.children)) {
-            isOptional = true
-            seg = seg.substring(1)
-        }
-        return { text: seg, isStatic, isWildcard, isOptional }
+function serializable(value: any, seen = new WeakSet<object>()): any {
+    if (value === null || typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number') return value
+    if (typeof value === 'bigint') return String(value)
+    if (typeof value !== 'object') return undefined
+    if (seen.has(value)) return '[Circular]'
+    seen.add(value)
+    if (Array.isArray(value)) return value.map((item) => serializable(item, seen))
+    const result: Record<string, any> = {}
+    each(Object.entries(value), ([key, item]) => {
+        const projected = serializable(item, seen)
+        if (projected !== undefined) result[key] = projected
     })
-    if (r.path === '*' && segLastIndex === 0) {
-        derived.isDefault = true
-    }
-    if (r.name) {
-        GlobalRouteNameMap.set(r.name, r)
-    }
-    if (parentRoute) {
-        derived.parentRouteItem = parentRoute
-    }
-    RouteItemDerivedMap.set(r, derived)
-
-    if (r.component || r.redirect) {
-        stackRoutes.push(r)
-        pathSegments = concat(pathSegs, pathSegments)
-        let i = pathSegments.length
-        eachRight(pathSegments, seg => {
-            if (seg.isOptional) {
-                i--
-                return
-            }
-            return false
-        })
-        MatchableRoutes.push({ routeItem: r, pathSegments, routeStack: stackRoutes, minLength: i })
-    }
-
-    if (r.children) {
-        each(r.children, cr => {
-            let segs = compact(cr.path.split(PATH_SPLITTER))
-            buildPathSegments(cr, segs, r, pathSegments, clone(stackRoutes))
-        })
-    }
-
+    return result
 }
-export function buildRoutePath(route: RouteOption) {
-    let routeItem = GlobalRouteNameMap.get(route?.name ?? '')
-    if (!routeItem) return
-    let params = route.params
-    let pathAry: string[] = []
-    while (routeItem) {
-        let derived: RouteItemDerivedInfo = RouteItemDerivedMap.get(routeItem)!
-        let pathStr = join(map(derived.pathSegments!, seg => {
-            let rs = ''
-            if (seg.isStatic) {
-                rs = seg.text
-            } else {
-                rs = seg.text.replace(PATH_PATTERN, (_a: string, b: string) => {
-                    if (!params || isUndefined(params[b])) {
-                        showTagError('Router', `Missing URL param '${b}'`)
-                        return
-                    }
 
-                    return params[b]
-                })
-            }
-            if (rs[0] === '?') {
-                rs = trim(rs).substring(1)
-            }
-            return rs
-        }), '/')
-        pathAry.unshift(pathStr)
-        routeItem = derived.parentRouteItem
+function emptyMatchInfo(): RouteItemMatchedInfo {
+    return { routeMeta: {} as MatchableRouteMeta, matchedPath: [], params: {}, query: {}, queryString: '' }
+}
+
+function snapshotMatchInfo(context: RouteItemMatchedInfo): RouteItemMatchedInfo {
+    return {
+        routeMeta: context.routeMeta,
+        matchedPath: context.matchedPath.slice(),
+        params: { ...context.params },
+        query: { ...context.query },
+        queryString: context.queryString,
+        stackPaths: context.stackPaths?.map((path) => path.slice()),
+        stackParams: context.stackParams?.map((params) => ({ ...params })),
+        redirectedFrom: context.redirectedFrom,
     }
-    let query = ''
-    if (route.query) {
-        if (isString(route.query)) {
-            query = route.query
-        } else {
-            query = qs.stringify(route.query)
-        }
-        query = query.replace(/^\?/, '')
+}
+
+function splitUrl(url: string) {
+    const value = url.replace(/^#/, '')
+    const queryIndex = value.indexOf('?')
+    return queryIndex < 0
+        ? { path: value, queryString: '' }
+        : { path: value.slice(0, queryIndex), queryString: value.slice(queryIndex + 1) }
+}
+
+function normalizeRoutePath(path: string) {
+    const { path: url, queryString } = splitUrl(path)
+    const normalized = '/' + compact(url.split('/')).join('/')
+    return normalized + (queryString ? '?' + queryString : '')
+}
+
+function serializeQuery(query: RouteOption['query']) {
+    if (!query) return ''
+    if (typeof query === 'string') return query.replace(/^\?/, '')
+    return qs.stringify(query)
+}
+
+function cancelledOrSuperseded(id: number, url: string): NavigationResult {
+    return { status: isCurrent(id) ? 'cancelled' : 'superseded', url }
+}
+
+function isCurrent(id: number) {
+    return id === navigationGeneration
+}
+
+function compact<T>(values: T[]) {
+    return values.filter((value) => value !== '' && value !== null && value !== undefined)
+}
+
+function each<T>(values: T[] | undefined, callback: (value: T, index: number) => void | false) {
+    if (!values) return
+    for (let index = 0; index < values.length; index++) {
+        if (callback(values[index], index) === false) break
     }
-    return '/' + join(pathAry, '/') + '?' + query
+}
+
+function set(target: any, key: string, value: any) {
+    target[key] = value
 }

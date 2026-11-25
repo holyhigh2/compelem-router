@@ -47,7 +47,8 @@ compelem-router/
 
 ```bash
 npm run dev      # 启动开发服务器
-npm run build    # 构建产物（ESM / UMD）至dist
+npm run build    # 构建产物（ESM / UMD / 类型声明）至dist
+npm test         # 运行核心回归测试
 npm run preview  # 预览构建产物
 ```
 
@@ -79,13 +80,15 @@ npm run preview  # 预览构建产物
 - 本库依赖compelem，请确保版本兼容性
 - 路由状态管理通过store.ts实现单例模式
 - 组件守卫需要考虑Web Components的生命周期
-- 构建产物包括ESM和UMD两种格式
+- 构建产物包括ESM、UMD和ESM/CJS类型声明
+- 运行环境要求 Node.js 22 或更高版本
 
 ## 测试策略
 
-- 测试文件位于`test/`目录
-- 使用Vite的测试支持
-- 覆盖路由匹配、守卫执行、状态管理等核心功能
+- 单元测试位于`test/unit/`，浏览器示例位于`test/`
+- 使用 Node.js 原生测试 runner，经 `tsx` 加载 TypeScript
+- 使用 `happy-dom` 提供浏览器全局对象
+- 覆盖路由匹配、导航守卫、快照、状态管理等核心功能
 
 ## 性能优化
 

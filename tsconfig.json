@@ -10,7 +10,7 @@
     "types": [
       "vite/client"
     ],
-    "outDir": "/dist" // 输出目录配置，根据需要调整
+    "outDir": "./dist"
   },
   "include": [
     "src/**/*",
