@@ -105,12 +105,13 @@ export async function navigate(target?: string, navigationId = invalidateNavigat
         if (routeItem.component) NextRouteOnComp.set(routeItem.component, nextRoute)
     }
 
-    updateActiveLinks(url)
     const rootRoute = targetRoute.routeStack.find((routeItem) => routeItem.component) ?? targetRoute.routeItem
     setRoute(toRoute, rootRoute, fromRoute)
     router.url = url
     router.queryString = queryString
     router.query = context.query ?? {}
+    // 提交期间挂载的 link 在 beforeMount 时 router.url 尚未更新，提交后重算激活态。
+    updateActiveLinks(url)
     RouteMatchedInfo.last = snapshotMatchInfo(context)
     router.afterEach(toRoute, fromRoute)
 

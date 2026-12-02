@@ -1,8 +1,10 @@
 import assert from "node:assert/strict"
 import { beforeEach, test } from "node:test"
-import { createRouter, useRoute, useRouter } from "../../src/index.js"
+import { createRouter, onRouteChange, RouterLink, useRoute, useRouter } from "../../src/index.js"
 import { matchRoutes, tryMatchRoute } from "../../src/utils.js"
 import type { Route, RouteItem } from "../../src/types.js"
+
+if (!customElements.get("l-router-link")) customElements.define("l-router-link", RouterLink as any)
 
 class Page {}
 const component = Page as any
@@ -211,4 +213,23 @@ test("external hash navigation preserves query strings", async () => {
 
 test("unsupported history mode fails fast", () => {
   assert.throws(() => createRouter({ mode: "history", routes: [] }), /not implemented/)
+})
+
+test("links mounted while the first navigation commits are activated after commit", async () => {
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 10))
+  createRouter({ mode: "hash", routes: [{ path: "/deep", component }] })
+
+  let link!: any
+  onRouteChange(() => {
+    if (link) return
+    link = document.createElement("l-router-link")
+    link.to = "/deep"
+    document.body.appendChild(link)
+  })
+
+  window.location.hash = "#/deep"
+  await settle()
+  assert.ok(link)
+  assert.equal(link.classList.contains("router-link-active"), true)
+  link.remove()
 })
