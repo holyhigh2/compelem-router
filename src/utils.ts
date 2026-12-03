@@ -2,6 +2,7 @@ import type { CompElem } from "compelem"
 import qs from "query-string"
 import { GlobalRouteNameMap, LastActiveLinks, NextRouteOnComp, OutletRenderedMap, PATH_PATTERN, PATH_SPLITTER, RouteItemDerivedMap, RouteMatchedInfo, RouterLinkToExactMap, RouterLinkToMap } from "./const.js"
 import { registerRouterDevtools, type RouterDevtoolsEntry, type RouterDevtoolsRouteNode } from "./devtools.js"
+import { publishNavigator } from "./navigation.js"
 import { Router } from "./router/Router.js"
 import { getLastRouteChange, getRouteVersion, onRouteChange, resetRouteState, routeProxy, setRoute } from "./store.js"
 import type { MatchableRouteMeta, Route, RouteItem, RouteItemDerivedInfo, RouteItemMatchedInfo, RouteOption, RouterOption } from "./types.js"
@@ -41,6 +42,8 @@ export function createRouter(options: RouterOption) {
     })
     router.routes = options.routes
     registerRouterDevtools(buildRouterDevtoolsEntry(options.mode))
+    // 自动向 eco 注册表发布：compelem-ui 等消费方无需额外配置即可使用 `to`
+    publishNavigator(router)
     return router
 }
 
